@@ -4,8 +4,9 @@ namespace RgbManager;
 
 /// <summary>
 /// Carte mère MSI à contrôleur Mystic Light « 185 octets » (B550-A PRO, USB 1462:7C56).
-/// Couleur fixe uniquement : on envoie la configuration complète des zones (rapport feature 0x52),
-/// sans jamais demander l'écriture en flash. L'état est donc volatil et réappliqué à chaque lancement.
+/// Couleur fixe uniquement : on envoie la configuration complète des zones (rapport feature 0x52).
+/// Écriture en flash (drapeau de sauvegarde) seulement sur demande : Engine ne le fait qu'une fois la couleur stable
+/// et différente de celle déjà enregistrée, pour que la carte l'affiche dès la mise sous tension.
 /// Protocole repris d'OpenRGB (Controllers/MSIMysticLightController, MSIMysticLight185Controller).
 /// </summary>
 sealed class MsiMysticLight : IDisposable
@@ -85,9 +86,9 @@ sealed class MsiMysticLight : IDisposable
 
     /// <summary>
     /// Met toutes les zones en couleur fixe (noir = éteint). Renvoie false si la carte ne confirme pas.
-    /// Comme Mystic Light : l'état actuel puis le nouveau, sans jamais le drapeau de sauvegarde en flash.
+    /// Comme Mystic Light : l'état actuel puis le nouveau. <paramref name="save"/> : le nouveau est aussi écrit en flash.
     /// </summary>
-    public bool SetStatic(byte r, byte g, byte b)
+    public bool SetStatic(byte r, byte g, byte b, bool save = false)
     {
         byte[] current = _dev.GetFeature(ReportId);
         byte[] packet = (byte[])current.Clone();
@@ -96,7 +97,7 @@ sealed class MsiMysticLight : IDisposable
         packet[ZoneOnBoard + 8] &= unchecked((byte)~FlagSyncJPipe);
 
         current[SaveFlag] = 0;
-        packet[SaveFlag] = 0;
+        packet[SaveFlag] = save ? (byte)1 : (byte)0;
         _dev.SetFeature(Compat.Slice(current, 0, PacketSize));
         Thread.Sleep(20);
         _dev.SetFeature(Compat.Slice(packet, 0, PacketSize));
@@ -104,12 +105,19 @@ sealed class MsiMysticLight : IDisposable
 
         // Relecture : effet et couleur principale de nos zones seulement. Le firmware réécrit lui-même d'autres
         // octets (zone Corsair, et la seconde couleur de la 5e LED intégrée, remise à 0 sur la B550-A PRO).
-        byte[] check = _dev.GetFeature(ReportId);
+        // Après une sauvegarde, le contrôleur écrit sa flash : relu trop tôt, il renvoie un état incohérent
+        // (constaté sur la B550-A PRO, alors que la couleur s'affiche bien). On lui laisse jusqu'à 2 s.
         var diffs = new List<string>();
-        foreach (int zone in _zones)
-            for (int i = zone; i < zone + 4; i++)
-                if (check[i] != packet[i]) diffs.Add($"[{i}] {packet[i]:X2}→{check[i]:X2}");
-        if (diffs.Count == 0) return true;
+        for (int attempt = 0; attempt < (save ? 4 : 1); attempt++)
+        {
+            if (save) Thread.Sleep(500);
+            byte[] check = _dev.GetFeature(ReportId);
+            diffs.Clear();
+            foreach (int zone in _zones)
+                for (int i = zone; i < zone + 4; i++)
+                    if (check[i] != packet[i]) diffs.Add($"[{i}] {packet[i]:X2}→{check[i]:X2}");
+            if (diffs.Count == 0) return true;
+        }
         Log.W($"{Name} : relu différent : {string.Join(", ", diffs.Take(12))}");
         return false;
     }

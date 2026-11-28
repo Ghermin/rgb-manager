@@ -89,6 +89,7 @@ static class Installer
     /// </summary>
     static void StopRunning()
     {
+        BootMode.TakeOver(); // instance du démarrage de Windows, si elle tourne encore
         if (Running().Count == 0) return;
         SingleInstance.SignalQuit();
         var until = DateTime.Now.AddSeconds(8);

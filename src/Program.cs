@@ -13,6 +13,7 @@ static class Program
     /// --portable : ne pas s'installer, tourner depuis ici.
     /// --uninstall : désinstalle (lancé par « Applications installées »).
     /// --no-elevate : ne pas redemander les droits admin.
+    /// --boot : lancé au démarrage de Windows par la tâche « RgbManager-Boot » (SYSTEM), voir BootMode.
     /// </summary>
     [STAThread]
     static int Main(string[] args)
@@ -87,10 +88,13 @@ static class Program
             return 0;
         }
 
+        if (args.Contains("--boot")) return BootMode.Run(admin);
+
         int i = Array.IndexOf(args, "--test");
         if (i >= 0)
         {
             int seconds = i + 1 < args.Length && int.TryParse(args[i + 1], out int n) ? n : 20;
+            BootMode.TakeOver();
             var engine = new Engine(Settings.Load(), admin);
             engine.Start();
             Thread.Sleep(seconds * 1000);
@@ -206,6 +210,10 @@ static class Program
     {
         using var single = new Mutex(true, @"Local\RgbManager.Instance", out bool first);
         if (!first) return 0;
+
+        // L'instance du démarrage de Windows a tenu les couleurs jusqu'ici : elle s'arrête, on prend le relais.
+        BootMode.TakeOver();
+        using var trayMark = BootMode.HoldTray();
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);

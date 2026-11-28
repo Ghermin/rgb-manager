@@ -27,9 +27,10 @@ Ce PC était piloté par LED Control, un script PowerShell séparé, fusionné i
 Leçons :
 
 1. **MSI, relecture** : après l'envoi, le firmware remet à 0 la seconde couleur de la 5e LED intégrée (octet 129). On ne compare donc que l'effet et la couleur principale de chaque zone (4 premiers octets).
-2. **MSI** : jamais le drapeau de sauvegarde (octet 184) : l'état reste volatil, réappliqué à chaque lancement. Les services `Mystic_Light_Service` et `MSI_Case_Service` (MSI Center) réécrivent l'éclairage : l'appli les arrête s'ils tournent.
+2. **MSI** : drapeau de sauvegarde (octet 184 = 1) : la carte garde la couleur à la mise sous tension au lieu de son arc-en-ciel. Écrit en flash, donc seulement quand la couleur change (10 s après le dernier réglage, comparée à `device-memory.ini`), jamais à chaque envoi. Les services `Mystic_Light_Service` et `MSI_Case_Service` (MSI Center) réécrivent l'éclairage : l'appli les arrête s'ils tournent.
 3. **Crucial** : au démarrage à froid, toutes les barrettes répondent en `0x27` et doivent être réadressées (`0x82EE` = emplacement, `0x82EF` = nouvelle adresse << 1, `0x82F0` = `0xF0`). Les adresses Crucial ne sont sondées que si WMI (`Win32_PhysicalMemory`) annonce des références `BL…`.
-4. **G513** : Windows expose aussi le clavier en *LampArray* (éclairage dynamique de Windows 11). Si l'éclairage dynamique est activé pour ce clavier dans les Paramètres, il peut reprendre la main.
+4. **Démarrage** : sans rien en mémoire, carte MSI, RAM Crucial et clavier font leur arc-en-ciel jusqu'à ce que l'appli les règle. La tâche `RgbManager-Boot` (SYSTEM, `--boot`) les règle dès le démarrage de Windows, avant l'ouverture de session, puis passe la main à l'instance de la session. La RAM Crucial n'a pas de sauvegarde connue, et le G513 prend la couleur de son profil embarqué : eux gardent leur effet pendant le BIOS. Clavier rebranché : `WM_DEVICECHANGE` → l'appli le retrouve et le règle.
+5. **G513** : Windows expose aussi le clavier en *LampArray* (éclairage dynamique de Windows 11). Si l'éclairage dynamique est activé pour ce clavier dans les Paramètres, il peut reprendre la main.
 
 ## Leçons apprises (PC ASUS)
 
@@ -66,7 +67,7 @@ Leçons :
 
 ### Logitech HID++ 2.0, Color LED Effects `0x8070`
 - Rapport long : `11 FF <index fonction> <fonction | 0x0E> 16 octets`. Index de `0x8070` demandé à la fonction racine (index 0).
-- `0x00` infos (nb de zones), `0x10` infos de zone (nb d'effets en [3]), `0x20` infos d'effet (ID en [2..3] : 0 éteint, 1 fixe), `0x30` régler : zone, effet, R, G, B, `0x02`, octet 12 (persistance) à 0.
+- `0x00` infos (nb de zones), `0x10` infos de zone (nb d'effets en [3]), `0x20` infos d'effet (ID en [2..3] : 0 éteint, 1 fixe), `0x30` régler : zone, effet, R, G, B, `0x02`, octet 12 (persistance) à 0. Le mettre à 1 ne change rien au G513 : à la mise sous tension (ou rebranché), il prend la couleur de son profil en mémoire embarquée (réglée par G HUB, protocole « onboard profiles » `0x8100`, pas utilisé ici).
 
 ### Corsair Commander CORE (HID, 97 octets)
 - Commande : `00 08 <c0> <c1> données…` ; réponse `00 <c0> <statut> …`.

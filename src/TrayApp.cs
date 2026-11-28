@@ -32,6 +32,7 @@ sealed class TrayApp : ApplicationContext
     IntPtr _iconHandle;
     readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 2 * 60 * 1000 };
     bool _checkingUpdate;
+    readonly DeviceWatcher _watcher = new();
 
     public TrayApp(bool admin)
     {
@@ -75,6 +76,7 @@ sealed class TrayApp : ApplicationContext
             _updateTimer.Start();
         }
 
+        _watcher.Changed += _engine.DevicesChanged; // clavier rebranché : il reprend la couleur
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.SessionEnding += OnSessionEnding;
 
@@ -362,6 +364,7 @@ sealed class TrayApp : ApplicationContext
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         SystemEvents.SessionEnding -= OnSessionEnding;
         _updateTimer.Dispose();
+        _watcher.Dispose();
         _engine.Stop();
         _tray.Visible = false;
         _tray.Dispose();
@@ -370,4 +373,42 @@ sealed class TrayApp : ApplicationContext
     }
 
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr handle);
+}
+
+/// <summary>
+/// Fenêtre invisible de premier niveau : Windows y diffuse WM_DEVICECHANGE (DBT_DEVNODES_CHANGED) à chaque appareil
+/// branché ou débranché. Regroupé : un seul signal 1,5 s après la dernière notification.
+/// </summary>
+sealed class DeviceWatcher : NativeWindow, IDisposable
+{
+    const int WM_DEVICECHANGE = 0x0219, DBT_DEVNODES_CHANGED = 0x0007;
+    readonly System.Windows.Forms.Timer _debounce = new() { Interval = 1500 };
+
+    public event Action Changed;
+
+    public DeviceWatcher()
+    {
+        _debounce.Tick += (_, _) =>
+        {
+            _debounce.Stop();
+            Changed?.Invoke();
+        };
+        CreateHandle(new CreateParams());
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_DEVICECHANGE && (int)m.WParam == DBT_DEVNODES_CHANGED)
+        {
+            _debounce.Stop();
+            _debounce.Start();
+        }
+        base.WndProc(ref m);
+    }
+
+    public void Dispose()
+    {
+        _debounce.Dispose();
+        DestroyHandle();
+    }
 }

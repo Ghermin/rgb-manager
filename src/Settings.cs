@@ -136,3 +136,48 @@ sealed class Settings
         return ((byte)(R * k), (byte)(G * k), (byte)(B * k));
     }
 }
+
+/// <summary>
+/// Couleur déjà enregistrée dans la mémoire de chaque appareil (C:\ProgramData\RgbManager\device-memory.ini) :
+/// on ne réécrit la flash que si elle change.
+/// </summary>
+static class DeviceMemory
+{
+    static readonly object Gate = new();
+    static string FilePath => Path.Combine(Log.Dir, "device-memory.ini");
+
+    public static string Get(string device)
+    {
+        lock (Gate)
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                foreach (var line in File.ReadAllLines(FilePath))
+                    if (line.StartsWith(device + "=", StringComparison.Ordinal)) return line.Substring(device.Length + 1).Trim();
+            }
+            catch { }
+            return null;
+        }
+    }
+
+    public static void Set(string device, string value)
+    {
+        lock (Gate)
+        {
+            try
+            {
+                var lines = File.Exists(FilePath)
+                    ? File.ReadAllLines(FilePath).Where(l => !l.StartsWith(device + "=", StringComparison.Ordinal)).ToList()
+                    : new List<string>();
+                lines.Add($"{device}={value}");
+                Directory.CreateDirectory(Log.Dir);
+                File.WriteAllLines(FilePath, lines);
+            }
+            catch (Exception ex)
+            {
+                Log.W($"Mémoire des appareils : écriture impossible ({ex.Message})");
+            }
+        }
+    }
+}

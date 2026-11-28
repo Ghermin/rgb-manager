@@ -19,6 +19,7 @@ sealed class Engine
     const int RamAnimationMs = 100;     // ~10 images/s pour la RAM (bus SMBus plus lent)
     const int FixedRetryMs = 30_000;    // nouvel essai si un appareil à couleur fixe a refusé
     const int FixedMinGapMs = 200;      // écart minimal entre deux écritures (curseur qu'on fait glisser)
+    const int DeviceSaveDelayMs = 10_000; // enregistrement dans la mémoire des appareils, une fois la couleur stable
 
     readonly Settings _settings;
     readonly object _gate = new();
@@ -28,6 +29,7 @@ sealed class Engine
     volatile bool _running;
     bool _applyPending = true;
     bool _logPending = true;
+    bool _devicesChanged;
 
     AuraMainboard _aura;
     bool _auraDirect;
@@ -39,6 +41,7 @@ sealed class Engine
     List<CrucialDram> _crucials = new();
     bool? _ballistix;
     LogitechHidpp _keyboard;
+    bool _keyboardLost;
     int _errors;
 
     public string BoardStatus { get; private set; } = "Carte mère : détection…";
@@ -92,6 +95,19 @@ sealed class Engine
         }
     }
 
+    /// <summary>
+    /// Un appareil USB a été branché ou débranché (WM_DEVICECHANGE) : on renvoie les couleurs, ce qui révèle un appareil
+    /// perdu (clavier rebranché, réinitialisé…), et on recherche les appareils manquants pendant 1 min.
+    /// </summary>
+    public void DevicesChanged()
+    {
+        lock (_gate)
+        {
+            _devicesChanged = true;
+            _applyPending = true;
+        }
+    }
+
     public void Stop()
     {
         if (!_running) return;
@@ -106,26 +122,39 @@ sealed class Engine
         Detect();
         var clock = Stopwatch.StartNew();
         const long Never = long.MinValue / 2;
-        long lastAura = Never, lastRam = Never, lastCc = Never, lastPumpCheck = 0, lastPumpLog = Never, lastDetect = 0, lastFixed = Never, lastFixedWrite = Never;
+        long lastAura = Never, lastRam = Never, lastCc = Never, lastPumpCheck = 0, lastPumpLog = Never, lastDetect = 0, lastFixed = Never, lastFixedWrite = Never, detectUntil = 300_000;
         int lowPumpReadings = 0;
-        bool fixedPending = false, logFixed = false;
+        bool fixedPending = false, logFixed = false, savePending = false;
+        long saveAt = 0;
 
         while (_running)
         {
             Settings s;
-            bool apply, log;
+            bool apply, log, changed;
             lock (_gate)
             {
                 s = _settings.Clone();
                 apply = _applyPending;
                 log = _logPending;
-                _applyPending = _logPending = false;
+                changed = _devicesChanged;
+                _applyPending = _logPending = _devicesChanged = false;
             }
 
             long now = clock.ElapsedMilliseconds;
+            if (changed && Missing)
+            {
+                detectUntil = Math.Max(detectUntil, now + 60_000);
+                lastDetect = Math.Min(lastDetect, now - 8_000); // appareil branché : recherche dans ~2 s
+            }
+            if (_keyboardLost)
+            {
+                _keyboardLost = false;
+                detectUntil = Math.Max(detectUntil, now + 60_000);
+                lastDetect = now - 8_000; // nouvel essai dans ~2 s : le temps que Windows le réinstalle
+            }
 
-            // Appareil pas prêt au démarrage de Windows : on réessaie toutes les 10 s pendant 5 min
-            if (Missing && now < 300_000 && now - lastDetect >= 10_000)
+            // Appareil pas prêt au démarrage de Windows (ou rebranché) : on réessaie toutes les 10 s, 5 min au démarrage
+            if (Missing && now < detectUntil && now - lastDetect >= 10_000)
             {
                 lastDetect = now;
                 if (Detect()) apply = true;
@@ -136,6 +165,10 @@ sealed class Engine
                 lastAura = lastRam = lastCc = lastFixed = Never;
                 fixedPending = true;
                 logFixed |= log;
+                // Mémoire des appareils (flash) : seulement une fois les réglages enregistrés et stables 10 s
+                // (chaque pas d'un curseur qu'on fait glisser repousse l'échéance)
+                savePending |= log;
+                saveAt = now + DeviceSaveDelayMs;
                 if (log)
                     Log.W($"Réglages : {s.Effect}, couleur {s.R},{s.G},{s.B}, luminosité {s.Brightness} % (carte mère {s.MainboardBrightness} %, " +
                           $"RAM {s.RamBrightness} %, watercooling {s.CommanderBrightness} %, clavier {s.KeyboardBrightness} %), vitesse {s.Speed}");
@@ -147,6 +180,12 @@ sealed class Engine
                 lastFixed = lastFixedWrite = now;
                 fixedPending = !ApplyFixed(s, logFixed);
                 logFixed = false;
+            }
+
+            if (savePending && !fixedPending && now >= saveAt)
+            {
+                savePending = false;
+                SaveToDevices(s);
             }
 
             bool animated = s.Effect is Effect.Breathing or Effect.Rainbow;
@@ -280,7 +319,7 @@ sealed class Engine
     /// </summary>
     bool ApplyFixed(Settings s, bool log)
     {
-        (byte, byte, byte) Scaled(int deviceBrightness) => s.Effect == Effect.Off ? ((byte)0, (byte)0, (byte)0) : s.ScaledColor(deviceBrightness);
+        (byte, byte, byte) Scaled(int deviceBrightness) => FixedColor(s, deviceBrightness);
         bool ok = true;
 
         if (_msi != null && s.Mainboard)
@@ -316,9 +355,50 @@ sealed class Engine
                 if (zones > 0) { if (log) Log.W($"{_keyboard.Name} : couleur {kb.Item1},{kb.Item2},{kb.Item3} sur {zones} zones"); }
                 else { ok = false; Log.W($"{_keyboard.Name} : aucune zone n'accepte la couleur fixe"); }
             }
-            catch (Exception ex) { ok = false; LogError(_keyboard.Name, ex); }
+            catch (Exception ex)
+            {
+                // Poignée morte (clavier débranché, rebranché ou réinitialisé) : on le lâche, Loop le recherche.
+                ok = false;
+                Log.W($"{_keyboard.Name} : perdu ({ex.GetType().Name} : {ex.Message}), nouvelle recherche");
+                _keyboard.Dispose();
+                _keyboard = null;
+                _keyboardLost = true;
+                KeyboardStatus = "Clavier : recherche…";
+                StatusChanged?.Invoke();
+            }
         }
         return ok;
+    }
+
+    static (byte, byte, byte) FixedColor(Settings s, int deviceBrightness) =>
+        s.Effect == Effect.Off ? ((byte)0, (byte)0, (byte)0) : s.ScaledColor(deviceBrightness);
+
+    /// <summary>
+    /// Enregistre la couleur dans la mémoire de la carte MSI, pour qu'elle l'affiche dès la mise sous tension (au lieu de son
+    /// arc-en-ciel). Seulement si elle diffère de celle déjà enregistrée : la flash s'use à chaque écriture.
+    /// RAM Crucial (pas de sauvegarde connue) et clavier (il prend la couleur de son profil en mémoire embarquée, que l'octet
+    /// de persistance de 0x8070 ne change pas) : c'est la tâche du démarrage de Windows qui les règle au plus tôt.
+    /// </summary>
+    void SaveToDevices(Settings s)
+    {
+        if (_msi != null && s.Mainboard)
+            SaveTo("msi", _msi.Name, FixedColor(s, s.MainboardBrightness), c => _msi.SetStatic(c.Item1, c.Item2, c.Item3, save: true));
+    }
+
+    void SaveTo(string key, string name, (byte, byte, byte) c, Func<(byte, byte, byte), bool> write)
+    {
+        string hex = $"{c.Item1:X2}{c.Item2:X2}{c.Item3:X2}";
+        if (DeviceMemory.Get(key) == hex) return;
+        try
+        {
+            if (write(c))
+            {
+                DeviceMemory.Set(key, hex);
+                Log.W($"{name} : couleur {c.Item1},{c.Item2},{c.Item3} enregistrée dans sa mémoire (affichée dès la mise sous tension)");
+            }
+            else Log.W($"{name} : enregistrement en mémoire non confirmé");
+        }
+        catch (Exception ex) { LogError(name, ex); }
     }
 
     bool Missing => (_aura == null && _msi == null) || (_admin && _rams.Count == 0 && _crucials.Count == 0) || _cc == null || _keyboard == null;
@@ -420,6 +500,7 @@ sealed class Engine
                 _keyboard = LogitechHidpp.Open();
                 found = true;
                 KeyboardStatus = $"Clavier {_keyboard.Name}";
+                Log.W($"{_keyboard.Name} : trouvé");
             }
             catch (Exception ex)
             {
