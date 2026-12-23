@@ -15,7 +15,7 @@ jobs:
     name: Windows
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Build
         shell: pwsh
         run: ./build.ps1
@@ -27,7 +27,7 @@ jobs:
           $exe = "$($v.Major).$($v.Minor).$($v.Build)"
           $tag = "$env:GITHUB_REF_NAME".TrimStart('v')
           if ($exe -ne $tag) { Write-Error "Étiquette v$tag mais AssemblyVersion $exe dans src/Compat.cs"; exit 1 }
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: RgbManager
           path: out/RgbManager.exe
@@ -39,7 +39,7 @@ jobs:
     needs: [windows]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: RgbManager
           path: dist
